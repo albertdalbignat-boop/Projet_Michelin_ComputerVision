@@ -1,0 +1,1 @@
+Project setup and usage are documented in the [repository README](../../README.md).

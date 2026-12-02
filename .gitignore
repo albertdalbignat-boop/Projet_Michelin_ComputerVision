@@ -1,0 +1,22 @@
+# Local datasets
+/data/
+
+# Training outputs and model checkpoints
+/outputs/
+/code/ssd_transfer/outputs/
+*.pth
+*.pt
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+
+# Notebook state
+.ipynb_checkpoints/
+
+# Local annotation tool executable
+/tools/labelImg/labelImg.exe
