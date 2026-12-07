@@ -27,10 +27,8 @@ if __name__ == "__main__":
     global_list = []
 
     for xml_filepath in xml_files_list:
-        with open(os.path.join(xml_filepath)) as f:
+        with open(xml_filepath, 'rb') as f:
             soup = BeautifulSoup(f, 'xml')
-
-        folder = soup.folder.text
 
         # Get a list of all objects in this image.
         objects = soup.find_all('object')

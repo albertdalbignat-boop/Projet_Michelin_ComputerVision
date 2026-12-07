@@ -9,8 +9,6 @@ Le sujet demande une étude de faisabilité, une analyse des performances et une
 ```text
 data/
 	tire_wear/      Images et annotations XML du projet
-	coco_subset/    Sous-ensembles COCO et annotations JSON
-	coco/           Données COCO sources, si nécessaires
 code/
 	ssd_transfer/   Script SSD, utilitaires et configuration Python
 tools/
@@ -22,31 +20,50 @@ Les dossiers de données et l'exécutable LabelImg restent locaux et ne sont pas
 
 ## État du projet
 
-Le dépôt contient un premier prototype de détection par SSD avec transfert d'apprentissage et des utilitaires de préparation des données. Le script `code/ssd_transfer/main.py` enchaîne actuellement un entraînement COCO puis un entraînement sur les annotations de pneumatiques. C'est un point de départ expérimental, pas encore un pipeline prêt à l'emploi.
+Le dépôt contient un premier prototype de détection par SSD avec transfert d'apprentissage et des utilitaires de préparation des données. Le script `code/ssd_transfer/main.py` part du SSD300 de torchvision, déjà entraîné sur COCO, et l'entraîne sur les annotations de pneumatiques. C'est la référence à laquelle comparer les améliorations suivantes.
 
 ## Installation
 
-Prérequis : Python 3.12 (version indiquée dans `code/ssd_transfer/.python-version`). PyTorch et torchvision doivent être installés séparément selon le matériel utilisé (CPU ou CUDA) : [instructions officielles PyTorch](https://pytorch.org/get-started/locally/).
-
-Depuis la racine du dépôt, installez le projet et ses dépendances :
+Prérequis : Python 3.12 ou plus récent. Depuis la racine du dépôt, créez un environnement, puis installez le projet et ses dépendances :
 
 ```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 python -m pip install -e ./code/ssd_transfer
 ```
 
-## Données et entraînement
-
-Les données ne sont pas versionnées dans Git. Placez les données du projet sous `data/tire_wear/` : les images et fichiers XML vont dans `image_base/`, et les listes `image_names_train.txt` et `image_names_val.txt` à la racine de `tire_wear/`. L'utilitaire `code/ssd_transfer/utilities/create_train_val_txt_files.py` prépare ces listes à partir de `code/ssd_transfer/utilities/parameters.json`.
-
-Le prototype COCO utilise `data/coco_subset/` avec les dossiers d'images `subset_train_images_2014/`, `subset_valid_images_2014/`, `subset_test_images_2014/` et les annotations dans `train_val_annotations/`. Pour régénérer ce sous-ensemble, placez les données COCO complètes sous `data/coco/` et lancez `code/ssd_transfer/utilities/subset_coco.py` depuis la racine.
-
-Après avoir installé les dépendances et placé les fichiers attendus, lancez depuis la racine :
+PyTorch s'installe séparément selon le matériel. Pour une carte NVIDIA :
 
 ```powershell
-python code/ssd_transfer/main.py
+python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
 ```
 
-Le script utilise CUDA si PyTorch la détecte, sinon le CPU. Les modèles et visualisations sont enregistrés dans `outputs/`.
+Pour les autres configurations, voir les [instructions officielles PyTorch](https://pytorch.org/get-started/locally/). `python code/ssd_transfer/utilities/test_gpu.py` vérifie que la carte est détectée.
+
+## Données et entraînement
+
+Les données ne sont pas versionnées dans Git. Placez les images et les fichiers XML dans `data/tire_wear/image_base/`, puis créez les listes d'entraînement et de validation depuis la racine :
+
+```powershell
+python code/ssd_transfer/utilities/create_train_val_txt_files.py
+```
+
+Les classes, la taille minimale des images et la part de validation se règlent dans `code/ssd_transfer/utilities/parameters.json`. Un même pneu est photographié de nombreuses fois à la suite : le découpage se fait donc par jour de prise de vue, pour que des photos presque identiques ne se retrouvent pas à la fois en entraînement et en validation.
+
+Lancez ensuite l'entraînement :
+
+```powershell
+python code/ssd_transfer/main.py --epochs 20 --batch-size 8
+```
+
+Le script utilise CUDA si PyTorch la détecte, sinon le CPU. Il enregistre dans `outputs/` (ou dans le dossier donné par `--output-dir`, pour conserver plusieurs expériences) :
+
+- `ssd300_usure_best.pth` : le modèle de meilleur mAP en validation, à recharger avec `load_checkpoint` ;
+- `ssd300_usure_final.pth` : le modèle de la dernière époque ;
+- `ssd300_usure_history.json` et `ssd300_usure_curves.png` : les pertes et métriques par époque ;
+- `prediction_usure.jpg` : un exemple de prédiction.
+
+L'utilitaire `code/ssd_transfer/utilities/subset_coco.py`, fourni avec le prototype initial, extrait un sous-ensemble de COCO. Il n'est plus nécessaire à l'entraînement.
 
 ## Suite du travail
 

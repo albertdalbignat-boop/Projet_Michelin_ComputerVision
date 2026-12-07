@@ -1,6 +1,7 @@
 import os
 os.environ["KMP_DUPLICATE_LIB_OK"]="TRUE"
 
+import argparse
 import json
 import xml.etree.ElementTree as ET
 from collections import defaultdict
@@ -12,7 +13,6 @@ import numpy as np
 import torch
 from albumentations.pytorch import ToTensorV2
 from PIL import Image, ImageDraw, ImageFont
-from pycocotools.coco import COCO
 from torch.utils.data import DataLoader, Dataset
 from torchvision.models.detection import _utils as model_utils
 from torchvision.models.detection import ssd300_vgg16
@@ -21,211 +21,98 @@ from torchvision.models.vgg import VGG16_Weights
 from tqdm import tqdm
 
 
+IMAGE_SIZE = 300  # input size of SSD300, cannot be changed without changing the model
+
+
+def build_transform() -> A.Compose:
+    """
+    Resize and scale the pixels to [0, 1], nothing more: the torchvision SSD applies its own
+    mean/std normalization (model.transform), so the ImageNet one must not be applied here.
+    """
+    return A.Compose([
+        A.Resize(IMAGE_SIZE, IMAGE_SIZE),
+        A.Normalize(mean=(0.0, 0.0, 0.0), std=(1.0, 1.0, 1.0), max_pixel_value=255.0),
+        ToTensorV2()
+    ], bbox_params=A.BboxParams(format='pascal_voc', label_fields=['labels'], min_area=1, min_visibility=0.0))
+
+
 # -----------------------------
-# Datasets
+# Dataset
 # -----------------------------
-
-class COCODataset(Dataset):
-    """COCO format dataset returning (image_tensor, target_dict)."""
-    def __init__(self, root_dir: str, annotation_file: str, transforms=None, min_area: float = 0.0):
-        self.root_dir = root_dir
-        self.coco = COCO(annotation_file)
-        self.image_ids = [img_id for img_id in self.coco.imgs.keys() if len(self.coco.getAnnIds(imgIds=img_id)) > 0]
-        self.cat_ids = self.coco.getCatIds()
-        self.cat_id_to_idx = {cat_id: i + 1 for i, cat_id in enumerate(self.cat_ids)}  # 0 is background
-        self.class_names = [c['name'] for c in self.coco.loadCats(self.cat_ids)]
-        self.transforms = transforms
-        self.min_area = min_area
-        print(f"COCO dataset loaded: {len(self.image_ids)} images, {len(self.class_names)} classes")
-
-    def __len__(self):
-        return len(self.image_ids)
-
-    def __getitem__(self, idx: int):
-        image_id = self.image_ids[idx]
-        img_info = self.coco.loadImgs(image_id)[0]
-        img_path = os.path.join(self.root_dir, img_info['file_name'])
-        image = Image.open(img_path).convert('RGB')
-        w, h = image.size
-
-        ann_ids = self.coco.getAnnIds(imgIds=image_id)
-        anns = self.coco.loadAnns(ann_ids)
-
-        boxes = []
-        labels = []
-        areas = []
-        iscrowd = []
-        for ann in anns:
-            if ann['area'] < self.min_area:
-                continue
-            x, y, bw, bh = ann['bbox']
-            x1, y1, x2, y2 = x, y, x + bw, y + bh
-            # clamp
-            x1 = max(0, min(x1, w - 1))
-            y1 = max(0, min(y1, h - 1))
-            x2 = max(x1 + 1, min(x2, w))
-            y2 = max(y1 + 1, min(y2, h))
-            bw2 = x2 - x1
-            bh2 = y2 - y1
-            area = bw2 * bh2
-            if area < self.min_area or bw2 < 2 or bh2 < 2:
-                continue
-            boxes.append([x1, y1, x2, y2])
-            labels.append(self.cat_id_to_idx[ann['category_id']])
-            areas.append(area)
-            iscrowd.append(ann.get('iscrowd', 0))
-
-        if len(boxes) == 0:
-            # Skip images without usable boxes by picking another index (rare in filtered list)
-            return self.__getitem__((idx + 1) % len(self))
-
-        # Albumentations
-        if self.transforms:
-            transformed = self.transforms(image=np.array(image), bboxes=boxes, labels=labels)
-            img_tensor = transformed['image']
-            boxes = transformed['bboxes']
-            labels = transformed['labels']
-        else:
-            # Basic conversion
-            from torchvision import transforms as T
-            img_tensor = T.ToTensor()(image)
-
-        boxes_tensor = torch.tensor(boxes, dtype=torch.float32)
-        labels_tensor = torch.tensor(labels, dtype=torch.int64)
-        areas_tensor = torch.tensor(areas, dtype=torch.float32)
-        iscrowd_tensor = torch.tensor(iscrowd, dtype=torch.uint8)
-
-        target = {
-            'boxes': boxes_tensor,
-            'labels': labels_tensor,
-            'image_id': torch.tensor([image_id]),
-            'area': areas_tensor,
-            'iscrowd': iscrowd_tensor
-        }
-        return img_tensor, target
-
 
 class UsureDataset(Dataset):
-    """VOC-style XML dataset used in original script."""
-    def __init__(self, list_file: str, images_dir: str, transforms=None, class_names: List[str] | None = None, min_area: float = 0.0):
-        if not os.path.isfile(list_file):
-            raise FileNotFoundError(list_file)
-        if not os.path.isdir(images_dir):
-            raise NotADirectoryError(images_dir)
-
+    """VOC-style XML dataset returning (image_tensor, target_dict)."""
+    def __init__(self, list_file: str, images_dir: str, class_names: List[str], transforms=None, min_area: float = 0.0):
         self.images_dir = images_dir
-        with open(list_file, 'r', encoding='utf-8') as f:
-            self.image_names = [l.strip() for l in f if l.strip()]
-        self.transforms = transforms
+        self.transforms = transforms or build_transform()
         self.min_area = min_area
+        self.class_names = class_names
+        self.cls_to_idx = {c: i + 1 for i, c in enumerate(class_names)}  # 0 is background
 
-        if class_names is None:
-            labels = set()
-            for name in self.image_names:
-                xml_path = os.path.join(images_dir, f"{name}.xml")
-                if not os.path.isfile(xml_path):
-                    continue
-                try:
-                    root = ET.parse(xml_path).getroot()
-                    for obj in root.findall('object'):
-                        n = obj.findtext('name')
-                        if n:
-                            labels.add(n.strip())
-                except Exception:
-                    continue
-            self.class_names = sorted(labels)
-        else:
-            self.class_names = class_names
-        self.cls_to_idx = {c: i + 1 for i, c in enumerate(self.class_names)}
-        print(f"Usure dataset loaded: {len(self.image_names)} images, {len(self.class_names)} classes")
+        with open(list_file, 'r', encoding='utf-8') as f:
+            names = [l.strip() for l in f if l.strip()]
+
+        # Images without any usable box are removed once and for all here, so that each remaining
+        # image is served exactly once per epoch
+        self.samples = []
+        for name in names:
+            boxes, labels = self._parse_xml(os.path.join(images_dir, f"{name}.xml"))
+            if boxes:
+                self.samples.append((name, boxes, labels))
+        if not self.samples:
+            raise ValueError(f"No usable image in {list_file}: check that the XML classes match {class_names}")
+        print(f"Usure dataset loaded: {len(self.samples)} images ({len(names) - len(self.samples)} without usable box), "
+              f"{len(self.class_names)} classes")
 
     def __len__(self):
-        return len(self.image_names)
+        return len(self.samples)
 
-    def _parse_xml(self, xml_path: str, w: int, h: int):
-        boxes, labels, areas, iscrowd = [], [], [], []
-
-        try:
-            root = ET.parse(xml_path).getroot()
-        except Exception:
-            return boxes, labels, areas, iscrowd
-
-        for obj in root.findall('object'):
-            name = obj.findtext('name')
-            if not name or name.strip() not in self.cls_to_idx:
-                continue
+    def _parse_xml(self, xml_path: str):
+        boxes, labels = [], []
+        for obj in ET.parse(xml_path).getroot().findall('object'):
+            name = (obj.findtext('name') or '').strip()
             bnd = obj.find('bndbox')
-            if bnd is None:
+            if name not in self.cls_to_idx or bnd is None:
                 continue
-
-            try:
-                xmin = float(bnd.findtext('xmin', '0'))
-                ymin = float(bnd.findtext('ymin', '0'))
-                xmax = float(bnd.findtext('xmax', '0'))
-                ymax = float(bnd.findtext('ymax', '0'))
-            except Exception:
-                continue
-            xmin = max(0, min(xmin, w - 1))
-            ymin = max(0, min(ymin, h - 1))
-            xmax = max(xmin + 1, min(xmax, w))
-            ymax = max(ymin + 1, min(ymax, h))
-            bw = xmax - xmin
-            bh = ymax - ymin
-            area = bw * bh
-
-            if area < self.min_area or bw < 2 or bh < 2:
+            xmin, ymin, xmax, ymax = (float(bnd.findtext(k)) for k in ('xmin', 'ymin', 'xmax', 'ymax'))
+            bw, bh = xmax - xmin, ymax - ymin
+            if bw < 2 or bh < 2 or bw * bh < self.min_area:
                 continue
             boxes.append([xmin, ymin, xmax, ymax])
-            labels.append(self.cls_to_idx[name.strip()])
-            areas.append(area)
-            iscrowd.append(0)
-
-        return boxes, labels, areas, iscrowd
+            labels.append(self.cls_to_idx[name])
+        return boxes, labels
 
     def __getitem__(self, idx: int):
-        name = self.image_names[idx]
-        img_path = os.path.join(self.images_dir, f"{name}.jpg")
-        xml_path = os.path.join(self.images_dir, f"{name}.xml")
-        image = Image.open(img_path).convert('RGB')
+        name, raw_boxes, labels = self.samples[idx]
+        image = Image.open(os.path.join(self.images_dir, f"{name}.jpg")).convert('RGB')
         w, h = image.size
 
-        if os.path.isfile(xml_path):
-            boxes, labels, areas, iscrowd = self._parse_xml(xml_path, w, h)
-        else:
-            boxes, labels, areas, iscrowd = [], [], [], []
+        # clamp to the image
+        boxes = []
+        for xmin, ymin, xmax, ymax in raw_boxes:
+            xmin = max(0, min(xmin, w - 1))
+            ymin = max(0, min(ymin, h - 1))
+            boxes.append([xmin, ymin, max(xmin + 1, min(xmax, w)), max(ymin + 1, min(ymax, h))])
 
-        if len(boxes) == 0:
-            # skip empty annotation samples to keep training stable
-            return self.__getitem__((idx + 1) % len(self))
-
-        if self.transforms:
-            transformed = self.transforms(image=np.array(image), bboxes=boxes, labels=labels)
-            img_tensor = transformed['image']
-            boxes = transformed['bboxes']
-            labels = transformed['labels']
-        else:
-            from torchvision import transforms as T
-            img_tensor = T.ToTensor()(image)
-
+        transformed = self.transforms(image=np.array(image), bboxes=boxes, labels=labels)
         target = {
-            'boxes': torch.tensor(boxes, dtype=torch.float32),
-            'labels': torch.tensor(labels, dtype=torch.int64),
-            'image_id': torch.tensor([idx]),
-            'area': torch.tensor(areas, dtype=torch.float32),
-            'iscrowd': torch.tensor(iscrowd, dtype=torch.uint8)
+            # reshape: keeps the [N, 4] shape expected by the model even if a transform removes all boxes
+            'boxes': torch.tensor(np.array(transformed['bboxes']), dtype=torch.float32).reshape(-1, 4),
+            'labels': torch.tensor(np.array(transformed['labels']), dtype=torch.int64),
+            'image_id': torch.tensor([idx])
         }
 
-        return img_tensor, target
+        return transformed['image'], target
 
 
 # -----------------------------
 # Model utilities
 # -----------------------------
 
-def build_ssd(num_classes: int, freeze_backbone: bool = False, image_size: int = 300) -> torch.nn.Module:
+def build_ssd(num_classes: int, freeze_backbone: bool = False) -> torch.nn.Module:
     # Download model when calling for the first time
     model = ssd300_vgg16(weights=SSD300_VGG16_Weights.DEFAULT, weights_backbone=VGG16_Weights.DEFAULT)
-    in_channels = model_utils.retrieve_out_channels(model.backbone, (image_size, image_size))
+    in_channels = model_utils.retrieve_out_channels(model.backbone, (IMAGE_SIZE, IMAGE_SIZE))
     num_anchors = model.anchor_generator.num_anchors_per_location()
     model.head.classification_head = SSDClassificationHead(
         in_channels=in_channels,
@@ -233,14 +120,21 @@ def build_ssd(num_classes: int, freeze_backbone: bool = False, image_size: int =
         num_classes=num_classes,
     )
 
-    model.transform.min_size = (image_size,)
-    model.transform.max_size = image_size
-
     if freeze_backbone:
         for p in model.backbone.parameters():
             p.requires_grad = False
 
     return model
+
+
+def load_checkpoint(path: str, device: str) -> Tuple[torch.nn.Module, List[str]]:
+    """Rebuild a trained model from a file saved by train_and_evaluate. Returns (model, class_names)."""
+    checkpoint = torch.load(path, map_location=device)
+    model = build_ssd(len(checkpoint['class_names']) + 1).to(device)
+    model.load_state_dict(checkpoint['model_state_dict'])
+    model.eval()
+    return model, checkpoint['class_names']
+
 
 # -----------------------------
 # Training / Validation loops
@@ -261,19 +155,16 @@ def train_one_epoch(model, dataloader, optimizer, device, epoch: int):
         targets = [{k: v.to(device) for k, v in t.items()} for t in targets]
         optimizer.zero_grad()
 
-        try:
-            loss_dict = model(images, targets)
-            losses = sum(loss for loss in loss_dict.values())
-            if torch.isfinite(losses):
-                losses.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                optimizer.step()
-                total += losses.item()
-                count += 1
-                pbar.set_postfix(loss=f"{losses.item():.4f}", avg=f"{(total/max(count,1)):.4f}")
-        except Exception as e:
-            print(f"Batch error: {e}")
-            continue
+        loss_dict = model(images, targets)
+        losses = sum(loss for loss in loss_dict.values())
+        if not torch.isfinite(losses):
+            raise RuntimeError(f"Loss is {losses.item()} at epoch {epoch}: try a lower learning rate")
+        losses.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+        total += losses.item()
+        count += 1
+        pbar.set_postfix(loss=f"{losses.item():.4f}", avg=f"{(total/count):.4f}")
 
     return total / max(count, 1)
 
@@ -417,16 +308,7 @@ def _compute_micro_auprc(gt_boxes, preds_per_class, gt_count_per_class, iou_thr=
         precisions.append(tp_run / max(1, tp_run + fp_run))
         recalls.append(tp_run / total_gt)
 
-    if not recalls:
-        return 0.0
-    r = np.array(recalls); p = np.array(precisions)
-    order = np.argsort(r)
-    r = r[order]; p = p[order]
-
-    for i in range(p.size - 1, 0, -1):
-        p[i-1] = max(p[i-1], p[i])
-
-    return float(np.trapz(p, r))
+    return _integrate_pr(np.array(recalls), np.array(precisions))
 
 def _forward_and_collect(model, images, targets, device, gt_boxes, preds_per_class):
     images = [img.to(device) for img in images]
@@ -467,7 +349,7 @@ def _forward_and_collect(model, images, targets, device, gt_boxes, preds_per_cla
 
     return losses
 
-def validate(model, dataloader, device, epoch : int | None = None):
+def validate(model, dataloader, device, epoch : int | None = None) -> Dict[str, float]:
     # Need model in training mode for it to return loss dict (torchvision detection API)
     was_training = model.training
     model.train()
@@ -484,17 +366,10 @@ def validate(model, dataloader, device, epoch : int | None = None):
 
     with torch.no_grad():
         for images, targets in pbar:
-            if any(t['boxes'].numel() == 0 for t in targets):
-                continue
-            try:
-                losses = _forward_and_collect(model, images, targets, device, gt_boxes, preds_per_class)
-                if torch.isfinite(losses):
-                    total_loss += losses.item()
-                    count += 1
-                    pbar.set_postfix(val_loss=f"{losses.item():.4f}", avg=f"{(total_loss/max(count,1)):.4f}")
-            except Exception as e:
-                pbar.set_postfix(error=str(e))
-                continue
+            losses = _forward_and_collect(model, images, targets, device, gt_boxes, preds_per_class)
+            total_loss += losses.item()
+            count += 1
+            pbar.set_postfix(val_loss=f"{losses.item():.4f}", avg=f"{(total_loss/count):.4f}")
 
     # Metrics
     overall_map, map_per_iou, ap50, ap75, gt_count_per_class, class_ids = _compute_coco_ap(gt_boxes, preds_per_class)
@@ -508,25 +383,26 @@ def validate(model, dataloader, device, epoch : int | None = None):
     if not was_training:
         model.eval()
 
-    return total_loss / max(count, 1)
+    return {'loss': total_loss / max(count, 1), 'map': overall_map, 'ap50': ap50, 'ap75': ap75, 'auprc': auprc}
 
 
 # -----------------------------
 # Prediction & Visualization
 # -----------------------------
 
-def plot_curves(train_losses: List[float], val_losses: List[float], out_path: str):
+def plot_curves(history: List[Dict[str, float]], out_path: str):
+    epochs = [h['epoch'] for h in history]
     plt.figure(figsize=(12,5))
     plt.subplot(1,2,1)
-    plt.plot(train_losses, label='Train')
-    plt.plot(val_losses, label='Val')
+    plt.plot(epochs, [h['train_loss'] for h in history], marker='o', label='Train')
+    plt.plot(epochs, [h['loss'] for h in history], marker='o', label='Val')
     plt.xlabel('Epoch'); plt.ylabel('Loss'); plt.title('Loss Curves'); plt.grid(True); plt.legend()
     plt.subplot(1,2,2)
-    plt.plot(train_losses, label='Train')
-    plt.plot(val_losses, label='Val')
-    plt.yscale('log'); plt.xlabel('Epoch'); plt.ylabel('Loss (log)'); plt.title('Loss (Log)'); plt.grid(True); plt.legend()
+    plt.plot(epochs, [h['map'] for h in history], marker='o', label='mAP(0.50:0.95)')
+    plt.plot(epochs, [h['ap50'] for h in history], marker='o', label='AP50')
+    plt.xlabel('Epoch'); plt.ylabel('Score'); plt.title('Validation metrics'); plt.ylim(0, 1); plt.grid(True); plt.legend()
     plt.tight_layout()
-    plt.savefig(out_path, dpi=300)
+    plt.savefig(out_path, dpi=150)
     plt.close()
     print(f"Saved curves to {out_path}")
 
@@ -534,23 +410,14 @@ def plot_curves(train_losses: List[float], val_losses: List[float], out_path: st
 def predict_image(model,
                   image_path: str,
                   device: str,
-                  class_names: List[str],
                   transform=None,
                   conf_thresh: float = 0.5):
     model.eval()
     pil_image = Image.open(image_path).convert('RGB')
     orig_w, orig_h = pil_image.size
 
-    if transform is not None:
-        transformed = transform(image=np.array(pil_image), bboxes=[], labels=[])
-        img_tensor = transformed['image']
-    else:
-        basic = A.Compose([
-            A.Resize(300, 300),
-            A.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
-            ToTensorV2()
-        ])
-        img_tensor = basic(image=np.array(pil_image))['image']
+    transform = transform or build_transform()
+    img_tensor = transform(image=np.array(pil_image), bboxes=[], labels=[])['image']
 
     resized_h, resized_w = img_tensor.shape[1], img_tensor.shape[2]
     with torch.no_grad():
@@ -621,31 +488,42 @@ def train_and_evaluate(model: torch.nn.Module,
                        train_loader: DataLoader,
                        val_loader: DataLoader,
                        optimizer: torch.optim.Optimizer,
-                       scheduler: torch.optim.lr_scheduler._LRScheduler | None,
+                       scheduler: torch.optim.lr_scheduler.LRScheduler | None,
                        device: str,
                        epochs: int,
                        output_dir: str,
-                       prefix: str):
+                       prefix: str,
+                       class_names: List[str]) -> List[Dict[str, float]]:
+    """
+    Saves in output_dir: the model with the best validation mAP, the model of the last epoch, the
+    metrics of each epoch (json) and the curves.
+    """
     os.makedirs(output_dir, exist_ok=True)
-    train_losses: List[float] = []
-    val_losses: List[float] = []
+    history: List[Dict[str, float]] = []
+    best_map = -1.0
 
-    for epoch in range(epochs):
-        tr = train_one_epoch(model, train_loader, optimizer, device, epoch + 1)
-        va = validate(model, val_loader, device, epoch + 1)
+    for epoch in range(1, epochs + 1):
+        train_loss = train_one_epoch(model, train_loader, optimizer, device, epoch)
+        metrics = validate(model, val_loader, device, epoch)
         if scheduler:
             scheduler.step()
-        train_losses.append(tr)
-        val_losses.append(va)
-        # intermediate checkpoint every 5 epochs
-        if (epoch + 1) % 5 == 0 or (epoch + 1) == epochs:
-            torch.save({'model_state_dict': model.state_dict()}, os.path.join(output_dir, f'{prefix}_epoch_{epoch+1}.pth'))
+        history.append({'epoch': epoch, 'train_loss': train_loss, **metrics})
 
-    if epochs > 0:
-        plot_curves(train_losses, val_losses, os.path.join(output_dir, f'{prefix}_curves.png'))
-        torch.save({'model_state_dict': model.state_dict()}, os.path.join(output_dir, f'{prefix}_final.pth'))
+        checkpoint = {'model_state_dict': model.state_dict(), 'class_names': class_names, 'metrics': history[-1]}
+        if metrics['map'] > best_map:
+            best_map = metrics['map']
+            torch.save(checkpoint, os.path.join(output_dir, f'{prefix}_best.pth'))
+            print(f"New best model (mAP {best_map:.4f})")
+        if epoch == epochs:
+            torch.save(checkpoint, os.path.join(output_dir, f'{prefix}_final.pth'))
 
-    return train_losses, val_losses
+        # Written at each epoch so that nothing is lost if the training is interrupted
+        with open(os.path.join(output_dir, f'{prefix}_history.json'), 'w', encoding='utf-8') as f:
+            json.dump(history, f, indent=2)
+
+    plot_curves(history, os.path.join(output_dir, f'{prefix}_curves.png'))
+
+    return history
 
 
 # -----------------------------
@@ -653,129 +531,53 @@ def train_and_evaluate(model: torch.nn.Module,
 # -----------------------------
 
 def main():
+    parser = argparse.ArgumentParser(description="Train the SSD300 tire wear detector")
+    parser.add_argument('--epochs', type=int, default=20)
+    parser.add_argument('--batch-size', type=int, default=8)
+    parser.add_argument('--output-dir', default='outputs')
+    args = parser.parse_args()
+    if args.epochs < 1:
+        parser.error("--epochs must be at least 1")
+
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     print(f"Using device: {device}")
+    torch.manual_seed(42)
 
-    # ======================================================
-    # COCO DATASET
-    # ======================================================
-    print("\n=== Loading COCO subset ===")
+    train_list  = 'data/tire_wear/image_names_train.txt'
+    val_list    = 'data/tire_wear/image_names_val.txt'
+    images_dir  = 'data/tire_wear/image_base'
+    prefix      = 'ssd300_usure'
 
-    # Paths (subset versions for faster experimentation)
-    train_images_dir = 'data/coco_subset/subset_train_images_2014'
-    val_images_dir   = 'data/coco_subset/subset_valid_images_2014'
-    test_images_dir  = 'data/coco_subset/subset_test_images_2014'
-    train_ann        = 'data/coco_subset/train_val_annotations/subset_instances_train2014.json'
-    val_ann          = 'data/coco_subset/train_val_annotations/subset_instances_val2014.json'
-    saved_model_path = 'outputs/ssd300_coco_final.pth'
-    test_image_name  = 'COCO_test2014_000000000001.jpg'
-
-    # Inline transforms (train / val)
-    image_size = 300
-
-    train_transform = A.Compose([
-        A.Resize(image_size, image_size),
-        A.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
-        ToTensorV2()
-    ], bbox_params=A.BboxParams(format='pascal_voc', label_fields=['labels'], min_area=1, min_visibility=0.0))
-
-    val_transform = A.Compose([
-        A.Resize(image_size, image_size),
-        A.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
-        ToTensorV2()
-    ], bbox_params=A.BboxParams(format='pascal_voc', label_fields=['labels'], min_area=1, min_visibility=0.0))
-
-    # Datasets / loaders
-    coco_train = COCODataset(train_images_dir, train_ann, transforms=train_transform, min_area=32*32)
-    coco_val   = COCODataset(val_images_dir,   val_ann,   transforms=val_transform,   min_area=32*32)
-    num_classes_coco = len(coco_train.class_names) + 1  # + background
-    print(f"COCO classes ({num_classes_coco-1}): {coco_train.class_names}")
-
-    train_loader = DataLoader(coco_train, batch_size=8, shuffle=True,  collate_fn=detection_collate, num_workers=0)
-    val_loader   = DataLoader(coco_val,   batch_size=8, shuffle=False, collate_fn=detection_collate, num_workers=0)
-
-    # Model + optim
-    model = build_ssd(num_classes_coco, freeze_backbone=True).to(device)
-
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=1e-4)
-
-    scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer, milestones=[10, 15], gamma=0.1)
-
-    # Training epochs
-    epochs_coco = 1
-
-    if epochs_coco > 0:
-        train_and_evaluate(model, train_loader, val_loader, optimizer, scheduler, device, epochs_coco, 'outputs', 'ssd300_coco')
-
-    # prediction on a test image
-    test_image_path = os.path.join(test_images_dir, test_image_name)
-    if os.path.exists(test_image_path):
-        print("COCO prediction test...")
-        preds = predict_image(model, test_image_path, device, coco_train.class_names,
-                              transform=val_transform, conf_thresh=0.7)
-        visualize_predictions(test_image_path, preds, coco_train.class_names, save_path='outputs/prediction_coco.jpg')
-        print(f"Detections: {len(preds['labels'])}")
-        for l, s in zip(preds['labels'], preds['scores']):
-            cname = coco_train.class_names[l - 1] if l > 0 else 'bg'
-            print(f"  {cname}: {s:.3f}")
-
-    # inference using a checkpoint
-    model_checkpoint_path = saved_model_path
-    model = build_ssd(num_classes_coco, freeze_backbone=True).to(device)
-    if os.path.isfile(model_checkpoint_path):
-        model.load_state_dict(torch.load(model_checkpoint_path, map_location=device)['model_state_dict'])
-        print(f"Loaded checkpoint from {model_checkpoint_path}")
-    
-    val_loss = validate(model, val_loader, device)
-    
-
-    # ======================================================
-    # USURE DATASET
-    # ======================================================
-    print("\n=== Loading Usure dataset ===")
-
-    usure_train_list  = 'data/tire_wear/image_names_train.txt'
-    usure_val_list    = 'data/tire_wear/image_names_val.txt'
-    usure_images_dir  = 'data/tire_wear/image_base'
-
-    # Load class filter (optional) from parameters
     parameters_path = os.path.join(os.path.dirname(__file__), 'utilities', 'parameters.json')
     with open(parameters_path, 'r', encoding='utf-8') as f:
-        params = json.load(f)
-    class_filter = params.get('class_filter', None)
+        class_names = json.load(f)['class_filter']
 
-    # Datasets / loaders
-    usure_train = UsureDataset(usure_train_list, usure_images_dir, transforms=train_transform, class_names=class_filter, min_area=32*32)
-    usure_val   = UsureDataset(usure_val_list,   usure_images_dir, transforms=val_transform,   class_names=class_filter, min_area=32*32)
-    num_usure_classes = len(usure_train.class_names) + 1
-    print(f"Usure classes ({num_usure_classes-1}): {usure_train.class_names}")
+    # Datasets / loaders. Data augmentation, if any, goes in train_transform only
+    train_transform = build_transform()
+    val_transform = build_transform()
+    train_set = UsureDataset(train_list, images_dir, class_names, transforms=train_transform, min_area=32*32)
+    val_set   = UsureDataset(val_list,   images_dir, class_names, transforms=val_transform,   min_area=32*32)
+    print(f"Usure classes ({len(class_names)}): {class_names}")
 
-    usure_train_loader = DataLoader(usure_train, batch_size=8, shuffle=True,  collate_fn=detection_collate, num_workers=0)
-    usure_val_loader   = DataLoader(usure_val,   batch_size=8, shuffle=False, collate_fn=detection_collate, num_workers=0)
+    train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True,  collate_fn=detection_collate, num_workers=0)
+    val_loader   = DataLoader(val_set,   batch_size=args.batch_size, shuffle=False, collate_fn=detection_collate, num_workers=0)
 
-    # Build a fresh model for Usure
-    model_usure = build_ssd(num_usure_classes, freeze_backbone=False).to(device)
+    # Transfer learning: the torchvision weights are already trained on COCO
+    model = build_ssd(len(class_names) + 1, freeze_backbone=False).to(device)  # + background
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer, milestones=[10, 15], gamma=0.1)
 
-    optimizer_u = torch.optim.AdamW(model_usure.parameters(), lr=1e-4, weight_decay=1e-4)
-    scheduler_u = torch.optim.lr_scheduler.MultiStepLR(optimizer_u, milestones=[10, 15], gamma=0.1)
+    train_and_evaluate(model, train_loader, val_loader, optimizer, scheduler, device, args.epochs, args.output_dir, prefix, class_names)
 
-    # Short demo run; extend epochs for real training
-    epochs_usure = 1
-    train_and_evaluate(model_usure, usure_train_loader, usure_val_loader, optimizer_u, scheduler_u, device, epochs_usure, 'outputs', 'ssd300_usure')
-
-    # Single prediction on first validation sample
-    with open(usure_val_list, 'r', encoding='utf-8') as f:
-        first_name = f.readline().strip()
-    usure_test_image = os.path.join(usure_images_dir, f"{first_name}.jpg")
-    if os.path.exists(usure_test_image):
-        print("Usure prediction test...")
-        preds_u = predict_image(model_usure, usure_test_image, device, usure_train.class_names,
-                                transform=val_transform, conf_thresh=0.2)
-        visualize_predictions(usure_test_image, preds_u, usure_train.class_names, save_path='outputs/prediction_usure.jpg')
-        print(f"Usure detections: {len(preds_u['labels'])}")
-        for l, s in zip(preds_u['labels'], preds_u['scores']):
-            cname = usure_train.class_names[l - 1] if l > 0 else 'bg'
-            print(f"  {cname}: {s:.3f}")
+    # Single prediction on the first validation sample, with the best model
+    model, class_names = load_checkpoint(os.path.join(args.output_dir, f'{prefix}_best.pth'), device)
+    name, _, true_labels = val_set.samples[0]
+    image_path = os.path.join(images_dir, f"{name}.jpg")
+    preds = predict_image(model, image_path, device, conf_thresh=0.2)
+    visualize_predictions(image_path, preds, class_names, save_path=os.path.join(args.output_dir, 'prediction_usure.jpg'))
+    print(f"Prediction on {name} (truth: {[class_names[l - 1] for l in true_labels]}): {len(preds['labels'])} detections")
+    for l, sc in zip(preds['labels'], preds['scores']):
+        print(f"  {class_names[l - 1]}: {sc:.3f}")
 
 
 if __name__ == '__main__':
