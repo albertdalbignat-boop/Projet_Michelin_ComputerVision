@@ -15,7 +15,7 @@ Mise à jour : 7 décembre 2026. Cochez les cases au fur et à mesure.
 
 ## Étape 1 : établir la référence
 
-- [ ] Commit et push du code corrigé
+- [x] Commit et push du code corrigé
 - [ ] Chaque membre du groupe récupère le code et relance `create_train_val_txt_files.py`, car les listes train/val ne sont pas dans Git
 - [ ] Entraînement de 20 époques (15 à 20 min sur une RTX 3060) :
 
